@@ -1,6 +1,6 @@
-"""Точка входа BoTon: ДЕЖУРНЫЙ РЕЖИМ.
-Проверяет таблицу каждые 5 минут. Как только данные появились — отправляет
-рассылку и ЗАВЕРШАЕТСЯ. Повторных проверок после рассылки не делает.
+"""Точка входа BoTon: дежурный режим.
+Проверяет таблицу каждые 5 минут. Если врачей нет — ОДНО письмо заведующему
+за день, дальше молча ждёт. Как только врачи появились — рассылка и выход.
 """
 from time import sleep
 from datetime import timedelta
@@ -25,33 +25,26 @@ from log_store import ensure_log_sheet
 from report import send_summary_report
 from utils import now_moscow
 
-# Утренний статус — если report.py обновлён. Если нет — работаем без него.
 try:
     from report import send_morning_status
 except ImportError:
     send_morning_status = None
     print("ℹ️ В report.py нет send_morning_status — утренние статусы отключены")
 
-# ============================================================
-# НАСТРОЙКИ ДЕЖУРСТВА
-# ============================================================
-# Как часто проверять таблицу, пока данных нет (можно 5..10)
-CHECK_INTERVAL_MINUTES = 5
-# Сколько максимум живёт одно дежурство (лимит GitHub на job — 6 часов)
-MAX_WATCH_MINUTES = 350
+CHECK_INTERVAL_MINUTES = 5      # как часто проверять таблицу
+MAX_WATCH_MINUTES = 350         # сколько живёт одно дежурство (лимит GitHub 6 ч)
 
 CHECK_INTERVAL_SECONDS = CHECK_INTERVAL_MINUTES * 60
 MAX_WATCH_SECONDS = MAX_WATCH_MINUTES * 60
 
 
 def make_client():
-    """Свежий клиент Google — чтобы за часы дежурства не протух токен."""
     creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
     return gspread.authorize(creds)
 
 
 def get_tasks_sheet_by_date(spreadsheet, target_date):
-    """Ищет вкладку с именем-датой. Если нет — fallback. Если и его нет — (None, None)."""
+    """Вкладка с именем-датой → fallback → (None, None)."""
     sheet_name = target_date.strftime(TASKS_SHEET_DATE_FORMAT)
     try:
         sheet = spreadsheet.worksheet(sheet_name)
@@ -67,12 +60,12 @@ def get_tasks_sheet_by_date(spreadsheet, target_date):
             return None, None
 
 
-def notify(target_date, log_sheet, code, sheet_name="", stats=None):
-    """Утренний статус заведующему. Сам не дублируется — защита в report.py."""
+def notify(target_date, log_sheet, code, sheet_name="", stats=None, rows_count=None):
+    """Статус заведующему. Защита от повторов — внутри report.py (1 раз в день)."""
     if send_morning_status is None:
         return
     try:
-        send_morning_status(target_date, log_sheet, code, sheet_name, stats)
+        send_morning_status(target_date, log_sheet, code, sheet_name, stats, rows_count)
     except Exception as exc:
         print(f"⚠️ Не удалось отправить статус '{code}': {exc}")
 
@@ -106,10 +99,11 @@ def run_once(cycle):
 
     rows, stats, cols = load_task_rows(tasks_sheet, target_date)
     print_stats(stats)
+    rows_count = len(rows)
 
     if not rows:
         print(f"⚠️ Данных на сегодня нет. Проверю снова через {CHECK_INTERVAL_MINUTES} мин.")
-        notify(target_date, log_sheet, "NO_DATA", used_sheet_name)
+        notify(target_date, log_sheet, "NO_DATA", used_sheet_name, None, rows_count)
         return None
 
     result = send_today_assignments(tasks_sheet, log_sheet, doctors, rows, target_date, cols)
@@ -117,23 +111,21 @@ def run_once(cycle):
 
     if result.get("doctors", 0) > 0:
         send_summary_report(target_date, result, used_sheet_name)
-    else:
-        if result.get("errors", 0) > 0:
-            code = "ERROR"
-        elif result.get("not_found", 0) > 0:
-            code = "NOT_FOUND"
-        elif result.get("skipped", 0) > 0:
-            code = "ALREADY_SENT"
-        else:
-            code = "NO_DATA"
-        notify(target_date, log_sheet, code, used_sheet_name, result)
+        return result
+
+    # Никому не ушло. Про «уже отправлено» НЕ пишем — письмо уже было раньше.
+    if result.get("errors", 0) > 0:
+        notify(target_date, log_sheet, "ERROR", used_sheet_name, result, rows_count)
+    elif result.get("not_found", 0) > 0:
+        notify(target_date, log_sheet, "NOT_FOUND", used_sheet_name, result, rows_count)
+    elif result.get("skipped", 0) == 0:
+        notify(target_date, log_sheet, "NO_DATA", used_sheet_name, result, rows_count)
 
     return result
 
 
 def should_stop(result):
-    """Главная логика: продолжать проверки или закончить дежурство.
-    Возвращает (остановиться, пояснение)."""
+    """Продолжать проверки или завершить дежурство."""
     if result is None:
         return False, "данных для рассылки пока нет"
 
@@ -142,21 +134,17 @@ def should_stop(result):
     skipped = result.get("skipped", 0)
     not_found = result.get("not_found", 0)
 
-    # Ошибки почты — пробуем ещё, пока не уйдёт
     if errors > 0:
         return False, f"ошибок отправки: {errors} — повторю попытку"
 
-    # Рассылка выполнена — СТОП, таблицу больше не проверяем
     if doctors > 0:
         extra = f", не найдено в базе врачей: {not_found}" if not_found else ""
         return True, f"РАССЫЛКА ВЫПОЛНЕНА: писем отправлено {doctors}{extra}"
 
-    # Всё уже было отправлено раньше — СТОП
     if skipped > 0 and not_found == 0:
         return True, f"ВСЁ УЖЕ ОТПРАВЛЕНО РАНЕЕ ({skipped}) — повторно не отправляем"
 
-    # Отправлять нечего (например, ФИО не совпали) — ждём исправления
-    return False, "отправлять пока нечего"
+    return False, "врачи пока не найдены — жду, письмо заведующему уже отправлено"
 
 
 def main():
@@ -166,20 +154,18 @@ def main():
     print(f"   Окно рассылки: {ASSIGNMENT_HOUR_START:02d}:00–{ASSIGNMENT_HOUR_END:02d}:00 МСК")
     print(f"   Проверка таблицы каждые {CHECK_INTERVAL_MINUTES} минут")
     print(f"   Дежурство максимум до: {deadline.strftime('%H:%M')} МСК")
-    print(f"   После выполненной рассылки дежурство завершается сразу")
+    print(f"   Письмо заведующему о проблеме — строго ОДИН раз в день")
 
     cycle = 0
     while True:
         now = now_moscow()
 
         if now >= deadline:
-            print("\n⏹️ Дежурство окончено: вышло время запуска. "
-                  "Следующее дежурство по расписанию.")
+            print("\n⏹️ Дежурство окончено: вышло время запуска.")
             return
 
         if now.hour >= ASSIGNMENT_HOUR_END:
-            print(f"\n⏹️ Окно рассылки закрыто ({now.strftime('%H:%M')} МСК). "
-                  f"Дежурство окончено.")
+            print(f"\n⏹️ Окно рассылки закрыто ({now.strftime('%H:%M')} МСК). Выход.")
             return
 
         if now.hour < ASSIGNMENT_HOUR_START:
