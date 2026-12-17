@@ -33,6 +33,9 @@ except ImportError:
 
 CHECK_INTERVAL_MINUTES = 5      # как часто проверять таблицу
 MAX_WATCH_MINUTES = 350         # сколько живёт одно дежурство (лимит GitHub 6 ч)
+# Раньше этого часа ночной запуск НЕ спит до утра, а сразу выходит:
+# сон съел бы весь бюджет, а окна он всё равно увидел бы меньше часа.
+NIGHT_EXIT_BEFORE_HOUR = 5
 
 CHECK_INTERVAL_SECONDS = CHECK_INTERVAL_MINUTES * 60
 MAX_WATCH_SECONDS = MAX_WATCH_MINUTES * 60
@@ -113,7 +116,6 @@ def run_once(cycle):
         send_summary_report(target_date, result, used_sheet_name)
         return result
 
-    # Никому не ушло. Про «уже отправлено» НЕ пишем — письмо уже было раньше.
     if result.get("errors", 0) > 0:
         notify(target_date, log_sheet, "ERROR", used_sheet_name, result, rows_count)
     elif result.get("not_found", 0) > 0:
@@ -150,6 +152,14 @@ def should_stop(result):
 def main():
     started = now_moscow()
     deadline = started + timedelta(seconds=MAX_WATCH_SECONDS)
+
+    # Ночной запуск раньше 05:00 не спит до утра: сон съел бы весь бюджет.
+    if started.hour < NIGHT_EXIT_BEFORE_HOUR:
+        print(f"⏹️ Запуск в {started.strftime('%H:%M')} МСК — слишком рано.")
+        print(f"   Сон до {ASSIGNMENT_HOUR_START:02d}:00 съел бы почти всё дежурство.")
+        print(f"   Выхожу; утро покроет плановый запуск в {ASSIGNMENT_HOUR_START:02d}:00.")
+        return
+
     print(f"🟢 ДЕЖУРСТВО НАЧАТО {started.strftime('%d.%m.%Y %H:%M')} МСК")
     print(f"   Окно рассылки: {ASSIGNMENT_HOUR_START:02d}:00–{ASSIGNMENT_HOUR_END:02d}:00 МСК")
     print(f"   Проверка таблицы каждые {CHECK_INTERVAL_MINUTES} минут")
