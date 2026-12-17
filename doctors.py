@@ -67,27 +67,84 @@ def load_doctors(doctors_sheet):
     return doctors
 
 
+def _name_parts(value):
+    """Нормализованные слова из ФИО."""
+    return [p for p in normalize_text(value).split() if p]
+
+
+def _surname_index(parts):
+    """Фамилия — первое длинное слово.
+    Работает и для «Мордовина И.П.», и для «И.П. Мордовина»."""
+    for i, p in enumerate(parts):
+        if len(p) > 2:
+            return i
+    return 0
+
+
+def _initials_of(parts, skip_index=None):
+    """Инициалы — короткие слова (1–2 знака) без цифр.
+    Слова «кабинет», «инсультов», «ф2» инициалами не считаются."""
+    out = set()
+    for i, p in enumerate(parts):
+        if i == skip_index:
+            continue
+        if len(p) <= 2 and not any(ch.isdigit() for ch in p):
+            out.add(p[0])
+    return out
+
+
 def find_doctor_robust(source_name, doctors):
-    """Ищет врача по ФИО с нечётким сравнением."""
+    """Ищет врача по ФИО.
+    Умеет находить фамилию ВНУТРИ строки, например:
+    'Кабинет инсультов инфарктов Мордовина И.П.' → 'Мордовина Ирина Петровна'.
+    При однофамильцах не угадывает, а сообщает о неоднозначности.
+    """
     if not source_name or not doctors:
         return None
-    source_norm = normalize_text(source_name)
 
-    # Точное совпадение после нормализации
+    src = _name_parts(source_name)
+    if not src:
+        return None
+    src_set = set(src)
+
+    # 1. Точное совпадение после нормализации
     for doc in doctors:
-        if normalize_text(doc["name"]) == source_norm:
+        if _name_parts(doc["name"]) == src:
             return doc
 
-    # Совпадение по фамилии и инициалам
-    source_parts = source_norm.split()
+    # 2. Фамилия врача встречается в любом месте строки
+    candidates = []
     for doc in doctors:
-        doc_norm = normalize_text(doc["name"])
-        doc_parts = doc_norm.split()
-        if source_parts and doc_parts and source_parts[0] == doc_parts[0]:
-            if len(source_parts) == 1 or len(doc_parts) == 1:
-                return doc
-            source_initials = set(p[0] for p in source_parts[1:] if p)
-            doc_initials = set(p[0] for p in doc_parts[1:] if p)
-            if source_initials & doc_initials:
-                return doc
+        dp = _name_parts(doc["name"])
+        if not dp:
+            continue
+        s_idx = _surname_index(dp)
+        surname = dp[s_idx]
+        if surname in src_set:
+            candidates.append((doc, dp, s_idx, surname))
+
+    if not candidates:
+        return None
+
+    # 3. Сверяем инициалы, если они есть с обеих сторон
+    matched = []
+    for doc, dp, s_idx, surname in candidates:
+        src_ini = _initials_of(src, skip_index=src.index(surname))
+        doc_ini = _initials_of(dp, skip_index=s_idx)
+        if not src_ini or not doc_ini or (src_ini & doc_ini):
+            matched.append(doc)
+
+    if len(matched) == 1:
+        doc = matched[0]
+        if _name_parts(doc["name"]) != src:
+            print(f"ℹ️ ФИО распознано внутри строки: '{source_name}' → '{doc['name']}'")
+        return doc
+
+    if len(matched) > 1:
+        names = ", ".join(d["name"] for d in matched)
+        print(f"⚠️ Неоднозначное ФИО '{source_name}': подходят {names}. "
+              f"Уточните фамилию и инициалы в таблице заданий.")
+        return None
+
+    print(f"⚠️ Фамилия найдена, но инициалы не совпали: '{source_name}'")
     return None
