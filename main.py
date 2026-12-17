@@ -1,6 +1,7 @@
 """Точка входа BoTon: дежурный режим.
 Проверяет таблицу каждые 5 минут. Если врачей нет — ОДНО письмо заведующему
 за день, дальше молча ждёт. Как только врачи появились — рассылка и выход.
+Журнал BoTon_Log сам себе добавляет место, ручное обслуживание не нужно.
 """
 from time import sleep
 from datetime import timedelta
@@ -33,12 +34,64 @@ except ImportError:
 
 CHECK_INTERVAL_MINUTES = 5      # как часто проверять таблицу
 MAX_WATCH_MINUTES = 350         # сколько живёт одно дежурство (лимит GitHub 6 ч)
-# Раньше этого часа ночной запуск НЕ спит до утра, а сразу выходит:
-# сон съел бы весь бюджет, а окна он всё равно увидел бы меньше часа.
-NIGHT_EXIT_BEFORE_HOUR = 5
 
 CHECK_INTERVAL_SECONDS = CHECK_INTERVAL_MINUTES * 60
 MAX_WATCH_SECONDS = MAX_WATCH_MINUTES * 60
+
+# ============================================================
+# A + B: ЖУРНАЛ САМ СЕБЕ ГОТОВИТ МЕСТО
+# ============================================================
+LOG_MIN_FREE_ROWS = 500     # если свободно меньше — расширяем
+LOG_ROWS_CHUNK = 5000       # сколько строк добавляем за раз
+LOG_NEEDED_COLS = 10        # журнал использует только A..J (10 колонок)
+
+
+def ensure_log_capacity(log_sheet):
+    """Гарантирует место в журнале перед записью.
+    B: сжимает лишние колонки (данные только в A..J).
+    A: добавляет строки, если свободного места мало.
+    Ничего не удаляет — вся история сохраняется.
+    """
+    try:
+        total_rows = int(log_sheet.row_count)
+        total_cols = int(log_sheet.col_count)
+    except Exception as exc:
+        print(f"⚠️ Не удалось узнать размер журнала: {exc}")
+        return
+
+    # --- B: сжимаем колонки, если правее J ничего нет ---
+    if total_cols > LOG_NEEDED_COLS:
+        try:
+            values = log_sheet.get_all_values()
+            used_cols = max((len(r) for r in values), default=0)
+            if used_cols <= LOG_NEEDED_COLS:
+                log_sheet.resize(cols=LOG_NEEDED_COLS)
+                total_cols = LOG_NEEDED_COLS
+                print(f"📐 Журнал: колонки {total_cols if False else ''}"
+                      f"сжаты до {LOG_NEEDED_COLS} (данные только в A–J)")
+            else:
+                print(f"ℹ️ Журнал: правее J есть данные ({used_cols} колонок) "
+                      f"— колонки не трогаю")
+        except Exception as exc:
+            print(f"⚠️ Не удалось сжать колонки журнала: {exc}")
+
+    # --- A: добавляем строки, если места мало ---
+    try:
+        used_rows = len(log_sheet.col_values(1))
+    except Exception as exc:
+        print(f"⚠️ Не удалось посчитать строки журнала: {exc}")
+        return
+
+    free = total_rows - used_rows
+    if free < LOG_MIN_FREE_ROWS:
+        try:
+            log_sheet.add_rows(LOG_ROWS_CHUNK)
+            print(f"➕ Журнал: свободно было {free} строк → добавил {LOG_ROWS_CHUNK}. "
+                  f"Теперь {total_rows + LOG_ROWS_CHUNK} строк")
+        except Exception as exc:
+            print(f"❌ Не удалось добавить строки в журнал: {exc}")
+    else:
+        print(f"Журнал: свободно {free} строк — места достаточно")
 
 
 def make_client():
@@ -85,6 +138,9 @@ def run_once(cycle):
 
     log_spreadsheet = gc.open_by_key(LOG_SPREADSHEET_ID)
     log_sheet = ensure_log_sheet(log_spreadsheet)
+
+    # A + B: готовим место в журнале ДО любой записи
+    ensure_log_capacity(log_sheet)
 
     tasks_spreadsheet = gc.open_by_key(TASKS_SPREADSHEET_ID)
     tasks_sheet, used_sheet_name = get_tasks_sheet_by_date(tasks_spreadsheet, target_date)
@@ -152,18 +208,11 @@ def should_stop(result):
 def main():
     started = now_moscow()
     deadline = started + timedelta(seconds=MAX_WATCH_SECONDS)
-
-    # Ночной запуск раньше 05:00 не спит до утра: сон съел бы весь бюджет.
-    if started.hour < NIGHT_EXIT_BEFORE_HOUR:
-        print(f"⏹️ Запуск в {started.strftime('%H:%M')} МСК — слишком рано.")
-        print(f"   Сон до {ASSIGNMENT_HOUR_START:02d}:00 съел бы почти всё дежурство.")
-        print(f"   Выхожу; утро покроет плановый запуск в {ASSIGNMENT_HOUR_START:02d}:00.")
-        return
-
     print(f"🟢 ДЕЖУРСТВО НАЧАТО {started.strftime('%d.%m.%Y %H:%M')} МСК")
     print(f"   Окно рассылки: {ASSIGNMENT_HOUR_START:02d}:00–{ASSIGNMENT_HOUR_END:02d}:00 МСК")
     print(f"   Проверка таблицы каждые {CHECK_INTERVAL_MINUTES} минут")
     print(f"   Дежурство максимум до: {deadline.strftime('%H:%M')} МСК")
+    print(f"   Журнал: место проверяется и добавляется автоматически")
     print(f"   Письмо заведующему о проблеме — строго ОДИН раз в день")
 
     cycle = 0
