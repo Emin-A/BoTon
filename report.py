@@ -1,16 +1,23 @@
-"""Отчёт заведующему после рассылки + утренний статус (СТРОГО 1 раз в день)."""
+"""Отчёт заведующему после рассылки + уведомления о проблемах.
+Два независимых слота, максимум ДВА письма в день:
+  STATUS — данные/врачи (нет данных, нет вкладки, база пуста, ФИО не совпали)
+  CRASH  — технический сбой (таблицы, почта, непредвиденная ошибка)
+"""
 import gspread
 from config import *
 from utils import now_moscow
 from mailer import send_email
 
-# Отдельный лист для отметок об утренних статусах.
-# Не зависит от log_store.py — формат полностью под нашим контролем.
+# Отдельный лист для отметок. Не зависит от log_store.py —
+# формат полностью под нашим контролем.
 STATUS_SHEET_NAME = "BoTon_Status"
 STATUS_HEADERS = ["Дата", "Код причины", "Время МСК", "Кому отправлено"]
 
+# Какие коды считаются техническим сбоем (отдельный слот письма)
+CRASH_CODES = {"SHEET_ERROR", "CRASH", "ERROR"}
+
 # Защита внутри одного запуска: если лист недоступен, всё равно не спамим.
-_notified_dates = set()
+_notified_slots = set()      # пары (дата, класс)
 
 # code: (заголовок, что случилось, что делать)
 STATUS_INFO = {
@@ -25,7 +32,7 @@ STATUS_INFO = {
         "НЕ НАЙДЕНА ВКЛАДКА С СЕГОДНЯШНЕЙ ДАТОЙ",
         "В таблице заданий нет вкладки с именем ДД.ММ.ГГГГ "
         "и нет резервной вкладки.",
-        "Создайте вкладку с сегодняшней датой (например, 16.12.2026) "
+        "Создайте вкладку с сегодняшней датой (например, 17.12.2026) "
         "и заполните её.",
     ),
     "NO_DOCTORS": (
@@ -37,7 +44,8 @@ STATUS_INFO = {
         "ВРАЧИ ИЗ ЗАДАНИЙ НЕ НАЙДЕНЫ В БАЗЕ ВРАЧЕЙ",
         "ФИО из таблицы заданий не совпали ни с одним ФИО в листе «Врачи».",
         "Сверьте написание ФИО в обеих таблицах. Достаточно фамилии и "
-        "инициалов: «Иванов И.И.» найдёт «Иванов Иван Иванович».",
+        "инициалов: «Иванов И.И.» найдёт «Иванов Иван Иванович». "
+        "Если в колонке «Врач» указан кабинет — оставьте только ФИО.",
     ),
     "ERROR": (
         "ОШИБКА ОТПРАВКИ ПИСЕМ (SMTP)",
@@ -46,7 +54,25 @@ STATUS_INFO = {
         "Проверьте секреты SMTP_HOST / SMTP_USER / SMTP_PASSWORD "
         "и лог запуска в GitHub Actions.",
     ),
+    "SHEET_ERROR": (
+        "ОШИБКА GOOGLE ТАБЛИЦ — РАССЫЛКА ОСТАНОВЛЕНА",
+        "Бот не смог записать данные в таблицу. Отправка писем "
+        "приостановлена, чтобы не потерять отметки и не наделать дублей.",
+        "Проверьте таблицу журнала: свободное место и права доступа "
+        "сервисного аккаунта. Бот повторяет попытку каждые 5 минут.",
+    ),
+    "CRASH": (
+        "СБОЙ ПРОВЕРКИ — НЕПРЕДВИДЕННАЯ ОШИБКА",
+        "Проверка прервалась. Настоящий текст ошибки приведён ниже.",
+        "Пришлите текст ошибки администратору. "
+        "Бот повторяет попытку каждые 5 минут.",
+    ),
 }
+
+
+def _class_of(code):
+    """К какому слоту относится код: сбой или данные/врачи."""
+    return "CRASH" if code in CRASH_CODES else "STATUS"
 
 
 def _status_recipients():
@@ -60,7 +86,7 @@ def _status_recipients():
 
 
 def _get_status_sheet(log_sheet):
-    """Открывает (или создаёт) лист отметок об утренних статусах."""
+    """Открывает (или создаёт) лист отметок об уведомлениях."""
     ss = log_sheet.spreadsheet
     try:
         return ss.worksheet(STATUS_SHEET_NAME)
@@ -71,24 +97,34 @@ def _get_status_sheet(log_sheet):
         return ws
 
 
-def _status_already_sent(ws, date_str):
-    """Было ли уже письмо за эту дату (любая причина)."""
+def _slot_already_sent(ws, date_str, klass):
+    """Было ли уже письмо этого КЛАССА за эту дату.
+    Старые строки без кода считаются классом STATUS."""
     values = ws.get_all_values()
     for row in values[1:]:
-        if row and str(row[0]).strip() == date_str:
+        if not row:
+            continue
+        if str(row[0]).strip() != date_str:
+            continue
+        code = str(row[1]).strip() if len(row) > 1 else ""
+        if _class_of(code) == klass:
             return True
     return False
 
 
 def send_morning_status(target_date, log_sheet, code, sheet_name="",
-                        stats=None, rows_count=None):
-    """Утренний статус заведующему: рассылка не ушла и почему.
-    СТРОГО ОДИН РАЗ В ДЕНЬ, независимо от причины."""
+                        stats=None, rows_count=None, detail=None):
+    """Уведомление заведующему: рассылка не ушла и почему.
+    Один раз в день на каждый класс (STATUS и CRASH) — максимум 2 письма.
+    detail — настоящий текст ошибки, если был сбой."""
     date_str = target_date.strftime("%d.%m.%Y")
+    klass = _class_of(code)
+    slot = (date_str, klass)
+    label = "СБОЙ" if klass == "CRASH" else "СТАТУС"
 
     # --- защита 1: память внутри запуска ---
-    if date_str in _notified_dates and not FORCE_RESEND:
-        print(f"Статус за {date_str} уже отправлялся в этом запуске — пропускаю")
+    if slot in _notified_slots and not FORCE_RESEND:
+        print(f"{label} за {date_str} уже отправлялся в этом запуске — пропускаю")
         return False
 
     # --- защита 2: отметка в листе BoTon_Status ---
@@ -100,16 +136,16 @@ def send_morning_status(target_date, log_sheet, code, sheet_name="",
 
     if ws is not None and not FORCE_RESEND:
         try:
-            if _status_already_sent(ws, date_str):
-                _notified_dates.add(date_str)
-                print(f"Статус за {date_str} уже отправлялся сегодня — пропускаю")
+            if _slot_already_sent(ws, date_str, klass):
+                _notified_slots.add(slot)
+                print(f"{label} за {date_str} уже отправлялся сегодня — пропускаю")
                 return False
         except Exception as exc:
-            print(f"⚠️ Не удалось прочитать отметки статусов: {exc}")
+            print(f"⚠️ Не удалось прочитать отметки уведомлений: {exc}")
 
     recipients = _status_recipients()
     if not recipients:
-        print("❌ Не заданы адреса для статуса (REPORT_EMAIL / RESERVE_EMAILS)")
+        print("❌ Не заданы адреса (REPORT_EMAIL / RESERVE_EMAILS)")
         return False
 
     title, what, todo = STATUS_INFO.get(
@@ -118,8 +154,8 @@ def send_morning_status(target_date, log_sheet, code, sheet_name="",
     stats = stats or {}
     test_mark = " (ТЕСТОВЫЙ ПРОГОН)" if TEST_TO_RESERVE else ""
 
-    # --- РЕЗЕРВИРУЕМ отметку ДО отправки: спама не будет даже при сбое ---
-    _notified_dates.add(date_str)
+    # --- РЕЗЕРВИРУЕМ отметку ДО отправки: спама не будет даже при сбое почты ---
+    _notified_slots.add(slot)
     if ws is not None:
         try:
             ws.append_row(
@@ -128,20 +164,48 @@ def send_morning_status(target_date, log_sheet, code, sheet_name="",
                 value_input_option="RAW",
             )
         except Exception as exc:
-            print(f"⚠️ Не удалось записать отметку статуса: {exc}")
+            print(f"⚠️ Не удалось записать отметку уведомления: {exc}")
 
     rows_line = (f"  Строк с заданиями в таблице: .... {rows_count}\n"
                  if rows_count is not None else "")
 
+    detail_block = ""
+    if detail:
+        short = str(detail).strip()
+        if len(short) > 600:
+            short = short[:600] + " …(обрезано)"
+        detail_block = f"ТЕКСТ ОШИБКИ:\n  {short}\n\n"
+
+    if klass == "CRASH":
+        header = f"УВЕДОМЛЕНИЕ О СБОЕ BoTon v{VERSION}{test_mark}"
+        result_line = "РЕЗУЛЬТАТ: РАССЫЛКА ОСТАНОВЛЕНА ТЕХНИЧЕСКИМ СБОЕМ"
+        subject = f"[BoTon] СБОЙ за {date_str} — РАССЫЛКА ОСТАНОВЛЕНА{test_mark}"
+        footer = (
+            f"Письмо о сбое приходит ОДИН раз в день.\n"
+            f"Обычное уведомление о причине (нет данных / врачи не найдены)\n"
+            f"приходит отдельно и тоже не чаще одного раза в день.\n"
+            f"Итого не больше двух писем в сутки."
+        )
+    else:
+        header = f"УТРЕННИЙ СТАТУС РАССЫЛКИ BoTon v{VERSION}{test_mark}"
+        result_line = "РЕЗУЛЬТАТ: РАССЫЛКА ВРАЧАМ НЕ ОТПРАВЛЕНА"
+        subject = f"[BoTon] Рассылка за {date_str} — НЕ ОТПРАВЛЕНА{test_mark}"
+        footer = (
+            f"Это уведомление приходит ОДИН раз в день.\n"
+            f"Если случится технический сбой — придёт отдельное письмо о сбое\n"
+            f"(тоже одно в день). Итого не больше двух писем в сутки."
+        )
+
     body = (
-        f"УТРЕННИЙ СТАТУС РАССЫЛКИ BoTon v{VERSION}{test_mark}\n"
+        f"{header}\n"
         f"Дата заданий: {date_str}\n"
         f"Время проверки: {now_moscow().strftime('%d.%m.%Y %H:%M')} МСК\n"
         f"{'=' * 50}\n\n"
-        f"РЕЗУЛЬТАТ: РАССЫЛКА ВРАЧАМ НЕ ОТПРАВЛЕНА\n\n"
+        f"{result_line}\n\n"
         f"ПРИЧИНА: {title}\n\n"
         f"ЧТО ПРОИЗОШЛО:\n  {what}\n\n"
         f"ЧТО ДЕЛАТЬ:\n  {todo}\n\n"
+        f"{detail_block}"
         f"ИСТОЧНИК ДАННЫХ:\n"
         f"  Вкладка: {sheet_name or 'НЕ НАЙДЕНА'}\n\n"
         f"ЦИФРЫ ЭТОЙ ПРОВЕРКИ:\n"
@@ -152,22 +216,19 @@ def send_morning_status(target_date, log_sheet, code, sheet_name="",
         f"{'=' * 50}\n"
         f"Бот проверяет таблицу каждые 5 минут\n"
         f"с {ASSIGNMENT_HOUR_START:02d}:00 до {ASSIGNMENT_HOUR_END:02d}:00 МСК.\n"
-        f"Как только врачи будут найдены — рассылка уйдёт автоматически,\n"
+        f"Как только причина будет устранена — рассылка уйдёт автоматически,\n"
         f"и вам придёт обычный отчёт об отправке.\n\n"
-        f"Это уведомление приходит ОДИН раз в день.\n"
-        f"Повторно сегодня не придёт."
+        f"{footer}"
     )
-
-    subject = f"[BoTon] Рассылка за {date_str} — НЕ ОТПРАВЛЕНА{test_mark}"
 
     ok = False
     for addr in recipients:
         try:
             send_email(addr, subject, body)
-            print(f"✅ СТАТУС '{code}' ОТПРАВЛЕН на {addr} (один раз за {date_str})")
+            print(f"✅ {label} '{code}' ОТПРАВЛЕН на {addr} (один раз за {date_str})")
             ok = True
         except Exception as exc:
-            print(f"❌ ОШИБКА ОТПРАВКИ СТАТУСА на {addr}: {exc}")
+            print(f"❌ ОШИБКА ОТПРАВКИ УВЕДОМЛЕНИЯ на {addr}: {exc}")
     return ok
 
 
