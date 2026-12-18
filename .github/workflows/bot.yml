@@ -20,17 +20,26 @@ on:
           - 'true'
           - 'false'
 
-  # Дежурства с резервным утренним якорем.
-  # GitHub задерживает schedule, поэтому утро дублируется:
-  # если 07:00 приедет с опозданием, его подстрахует 06:00 или 10:00.
+  # Якоря каждый час с 06:00 до 19:00 МСК (03:00-16:00 UTC).
+  # GitHub часть выбросит — не страшно: любой приехавший запуск
+  # раскручивает цепочку дежурств до самого закрытия окна.
   schedule:
-    - cron: '0 3 * * *'    # 06:00 МСК — резервный утренний
-    - cron: '0 4 * * *'    # 07:00 МСК — основное утреннее
+    - cron: '0 3 * * *'    # 06:00 МСК
+    - cron: '0 4 * * *'    # 07:00 МСК
+    - cron: '0 5 * * *'    # 08:00 МСК
+    - cron: '0 6 * * *'    # 09:00 МСК
     - cron: '0 7 * * *'    # 10:00 МСК
+    - cron: '0 8 * * *'    # 11:00 МСК
+    - cron: '0 9 * * *'    # 12:00 МСК
     - cron: '0 10 * * *'   # 13:00 МСК
+    - cron: '0 11 * * *'   # 14:00 МСК
+    - cron: '0 12 * * *'   # 15:00 МСК
     - cron: '0 13 * * *'   # 16:00 МСК
+    - cron: '0 14 * * *'   # 17:00 МСК
+    - cron: '0 15 * * *'   # 18:00 МСК
     - cron: '0 16 * * *'   # 19:00 МСК
 
+# Новое дежурство заменяет предыдущее, очередь не копится.
 concurrency:
   group: boton-send
   cancel-in-progress: true
@@ -59,6 +68,8 @@ jobs:
         run: python main.py
         env:
           PYTHONUNBUFFERED: "1"
+          BOTON_DISPATCH_TOKEN: ${{ secrets.BOTON_DISPATCH_TOKEN }}
+          BOTON_WORKFLOW_FILE: bot.yml
           FORCE_RESEND: ${{ github.event.inputs.force_resend || 'false' }}
           TEST_TO_RESERVE: ${{ github.event.inputs.test_to_reserve || 'false' }}
           POEM_API_KEY: ${{ secrets.POEM_API_KEY }}
