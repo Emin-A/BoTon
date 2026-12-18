@@ -1,8 +1,13 @@
-"""Точка входа BoTon: дежурный режим.
-Проверяет таблицу каждые 5 минут. Если врачей нет — ОДНО письмо заведующему
-за день, дальше молча ждёт. Как только врачи появились — рассылка и выход.
-Журнал BoTon_Log сам себе добавляет место, ручное обслуживание не нужно.
+"""Точка входа BoTon: дежурный режим с ЦЕПОЧКОЙ самозапуска.
+Проверяет таблицу каждые 5 минут. Перед выходом по лимиту времени сам
+запускает следующее дежурство — покрытие дня не зависит от капризов расписания.
+Журнал BoTon_Log сам себе добавляет место. При сбое — честная причина в логе
+и письмо заведующему с текстом ошибки.
 """
+import os
+import json
+import inspect
+import urllib.request
 from time import sleep
 from datetime import timedelta
 import gspread
@@ -26,30 +31,71 @@ from log_store import ensure_log_sheet
 from report import send_summary_report
 from utils import now_moscow
 
+# Утренний статус: если report.py обновлён — умеем передавать текст ошибки.
+send_morning_status = None
+_STATUS_SUPPORTS_DETAIL = False
 try:
-    from report import send_morning_status
+    from report import send_morning_status as _sms
+    send_morning_status = _sms
+    _STATUS_SUPPORTS_DETAIL = "detail" in inspect.signature(_sms).parameters
 except ImportError:
-    send_morning_status = None
-    print("ℹ️ В report.py нет send_morning_status — утренние статусы отключены")
+    print("ℹ️ В report.py нет send_morning_status — уведомления отключены")
 
 CHECK_INTERVAL_MINUTES = 5      # как часто проверять таблицу
-MAX_WATCH_MINUTES = 350         # сколько живёт одно дежурство (лимит GitHub 6 ч)
+MAX_WATCH_MINUTES = 350         # лимит одного дежурства (GitHub убивает job на 6 ч)
 
 CHECK_INTERVAL_SECONDS = CHECK_INTERVAL_MINUTES * 60
 MAX_WATCH_SECONDS = MAX_WATCH_MINUTES * 60
 
 # ============================================================
-# A + B: ЖУРНАЛ САМ СЕБЕ ГОТОВИТ МЕСТО
+# ЖУРНАЛ САМ СЕБЕ ГОТОВИТ МЕСТО
 # ============================================================
 LOG_MIN_FREE_ROWS = 500     # если свободно меньше — расширяем
 LOG_ROWS_CHUNK = 5000       # сколько строк добавляем за раз
-LOG_NEEDED_COLS = 10        # журнал использует только A..J (10 колонок)
+LOG_NEEDED_COLS = 10        # журнал использует только A..J
+
+# ============================================================
+# ЦЕПОЧКА САМОЗАПУСКА
+# ============================================================
+DISPATCH_TOKEN = os.environ.get("BOTON_DISPATCH_TOKEN", "")
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+REF = os.environ.get("GITHUB_REF_NAME", "main")
+WORKFLOW_FILE = os.environ.get("BOTON_WORKFLOW_FILE", "bot.yml")
+
+
+def dispatch_next_duty(reason):
+    """Запускает следующее дежурство через GitHub API.
+    Без токена — молча пропускает, работает только расписание."""
+    if not DISPATCH_TOKEN or not REPO:
+        print("ℹ️ BOTON_DISPATCH_TOKEN не задан — цепочка выключена, "
+              "следующее дежурство только по расписанию")
+        return False
+    url = (f"https://api.github.com/repos/{REPO}"
+           f"/actions/workflows/{WORKFLOW_FILE}/dispatches")
+    body = json.dumps({"ref": REF}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={
+            "Authorization": f"Bearer {DISPATCH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "BoTon",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            if resp.status in (201, 204):
+                print(f"🔄 ЗАПУЩЕНО СЛЕДУЮЩЕЕ ДЕЖУРСТВО ({reason})")
+                return True
+            print(f"⚠️ GitHub ответил {resp.status} на самозапуск")
+    except Exception as exc:
+        print(f"⚠️ Не удалось запустить следующее дежурство: {exc}")
+    return False
 
 
 def ensure_log_capacity(log_sheet):
     """Гарантирует место в журнале перед записью.
-    B: сжимает лишние колонки (данные только в A..J).
-    A: добавляет строки, если свободного места мало.
+    Сжимает лишние колонки (данные только в A..J) и добавляет строки.
     Ничего не удаляет — вся история сохраняется.
     """
     try:
@@ -59,23 +105,21 @@ def ensure_log_capacity(log_sheet):
         print(f"⚠️ Не удалось узнать размер журнала: {exc}")
         return
 
-    # --- B: сжимаем колонки, если правее J ничего нет ---
     if total_cols > LOG_NEEDED_COLS:
         try:
             values = log_sheet.get_all_values()
             used_cols = max((len(r) for r in values), default=0)
             if used_cols <= LOG_NEEDED_COLS:
                 log_sheet.resize(cols=LOG_NEEDED_COLS)
+                print(f"📐 Журнал: колонки {total_cols} → {LOG_NEEDED_COLS} "
+                      f"(данные только в A–J)")
                 total_cols = LOG_NEEDED_COLS
-                print(f"📐 Журнал: колонки {total_cols if False else ''}"
-                      f"сжаты до {LOG_NEEDED_COLS} (данные только в A–J)")
             else:
                 print(f"ℹ️ Журнал: правее J есть данные ({used_cols} колонок) "
                       f"— колонки не трогаю")
         except Exception as exc:
             print(f"⚠️ Не удалось сжать колонки журнала: {exc}")
 
-    # --- A: добавляем строки, если места мало ---
     try:
         used_rows = len(log_sheet.col_values(1))
     except Exception as exc:
@@ -116,14 +160,48 @@ def get_tasks_sheet_by_date(spreadsheet, target_date):
             return None, None
 
 
-def notify(target_date, log_sheet, code, sheet_name="", stats=None, rows_count=None):
-    """Статус заведующему. Защита от повторов — внутри report.py (1 раз в день)."""
+def classify_error(text):
+    """По тексту ошибки выбирает честный код причины."""
+    t = (text or "").lower()
+    if ("exceeds grid limits" in t or "apierror" in t or "worksheet" in t
+            or "spreadsheet" in t or "quota" in t or "permission" in t):
+        return "SHEET_ERROR"
+    if "smtp" in t or "authentication" in t or "smtplib" in t:
+        return "ERROR"
+    return "CRASH"
+
+
+def notify(target_date, log_sheet, code, sheet_name="", stats=None,
+           rows_count=None, detail=None):
+    """Уведомление заведующему. Защита от повторов — внутри report.py."""
     if send_morning_status is None:
         return
     try:
-        send_morning_status(target_date, log_sheet, code, sheet_name, stats, rows_count)
+        if _STATUS_SUPPORTS_DETAIL:
+            send_morning_status(target_date, log_sheet, code, sheet_name,
+                                stats, rows_count, detail)
+        else:
+            send_morning_status(target_date, log_sheet, code, sheet_name,
+                                stats, rows_count)
     except Exception as exc:
-        print(f"⚠️ Не удалось отправить статус '{code}': {exc}")
+        print(f"⚠️ Не удалось отправить уведомление '{code}': {exc}")
+
+
+def notify_crash(target_date, error_text):
+    """Письмо заведующему о сбое. Журнал открываем отдельно:
+    сбой мог случиться раньше, чем мы его получили."""
+    if send_morning_status is None:
+        return
+    code = classify_error(error_text)
+    try:
+        gc = make_client()
+        log_spreadsheet = gc.open_by_key(LOG_SPREADSHEET_ID)
+        log_sheet = ensure_log_sheet(log_spreadsheet)
+    except Exception as exc:
+        print(f"⚠️ Журнал недоступен, письмо о сбое не отправить: {exc}")
+        return
+    print(f"📩 Сообщаю заведующему о сбое (код {code})")
+    notify(target_date, log_sheet, code, "", None, None, error_text)
 
 
 def run_once(cycle):
@@ -138,8 +216,6 @@ def run_once(cycle):
 
     log_spreadsheet = gc.open_by_key(LOG_SPREADSHEET_ID)
     log_sheet = ensure_log_sheet(log_spreadsheet)
-
-    # A + B: готовим место в журнале ДО любой записи
     ensure_log_capacity(log_sheet)
 
     tasks_spreadsheet = gc.open_by_key(TASKS_SPREADSHEET_ID)
@@ -182,8 +258,13 @@ def run_once(cycle):
     return result
 
 
-def should_stop(result):
-    """Продолжать проверки или завершить дежурство."""
+def should_stop(result, error_text=None):
+    """Продолжать проверки или завершить дежурство.
+    Сбой и отсутствие данных — разные причины, не путаем."""
+    if error_text:
+        short = error_text if len(error_text) <= 160 else error_text[:160] + "…"
+        return False, f"СБОЙ ПРОВЕРКИ: {short}"
+
     if result is None:
         return False, "данных для рассылки пока нет"
 
@@ -213,20 +294,28 @@ def main():
     print(f"   Проверка таблицы каждые {CHECK_INTERVAL_MINUTES} минут")
     print(f"   Дежурство максимум до: {deadline.strftime('%H:%M')} МСК")
     print(f"   Журнал: место проверяется и добавляется автоматически")
-    print(f"   Письмо заведующему о проблеме — строго ОДИН раз в день")
+    print(f"   Перед выходом по времени запущу следующее дежурство")
+    print(f"   При сбое проверки в письме будет настоящий текст ошибки")
 
     cycle = 0
     while True:
         now = now_moscow()
 
+        # Лимит времени: передаём эстафету, если день ещё не кончился
         if now >= deadline:
             print("\n⏹️ Дежурство окончено: вышло время запуска.")
+            if now.hour < ASSIGNMENT_HOUR_END:
+                dispatch_next_duty("лимит времени, окно ещё открыто")
+            else:
+                print("   Окно уже закрыто — цепочку не продолжаю.")
             return
 
+        # Окно закрылось — цепочка останавливается до утра
         if now.hour >= ASSIGNMENT_HOUR_END:
             print(f"\n⏹️ Окно рассылки закрыто ({now.strftime('%H:%M')} МСК). Выход.")
             return
 
+        # Рано утром — ждём открытия окна, потом работаем и передадим эстафету
         if now.hour < ASSIGNMENT_HOUR_START:
             print(f"⏳ Сейчас {now.strftime('%H:%M')} МСК — рано. "
                   f"Жду {ASSIGNMENT_HOUR_START:02d}:00.")
@@ -236,13 +325,16 @@ def main():
 
         cycle += 1
         result = None
+        error_text = None
         try:
             result = run_once(cycle)
         except Exception as exc:
+            error_text = str(exc)
             print(f"❌ Ошибка проверки №{cycle}: {exc}")
             print(f"   Повторю через {CHECK_INTERVAL_MINUTES} минут.")
+            notify_crash(now_moscow().date(), error_text)
 
-        stop, reason = should_stop(result)
+        stop, reason = should_stop(result, error_text)
         if stop:
             print(f"\n{'=' * 60}")
             print(f"✅ {reason}")
